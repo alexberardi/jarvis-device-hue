@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
-from typing import Any, Literal
+from typing import Any, AsyncIterator, Literal
 
 from jarvis_command_sdk import (
     IJarvisDeviceProtocol,
@@ -49,6 +51,28 @@ def _slugify(name: str) -> str:
 
 
 # Hue product archetypes → HA-style domains
+# watch_states: the first retry after a drop (doubling to the max), and how often unset
+# bridge settings are looked at again.
+_WATCH_RETRY_SECONDS: float = 5.0
+_WATCH_RETRY_MAX_SECONDS: float = 300.0
+_WATCH_UNCONFIGURED_SECONDS: float = 60.0
+
+
+def _changed_lights(event_data: Any) -> list[str]:
+    """The v1 light ids an event-stream message (a JSON list of events) names, in order, once each."""
+    ids: list[str] = []
+    for event in event_data if isinstance(event_data, list) else []:
+        if not isinstance(event, dict) or event.get("type") not in ("update", "add", "delete"):
+            continue
+        for item in event.get("data") or []:
+            ref: Any = item.get("id_v1") if isinstance(item, dict) else None
+            if isinstance(ref, str) and ref.startswith("/lights/"):
+                light_id = ref[len("/lights/"):]
+                if light_id and light_id not in ids:
+                    ids.append(light_id)
+    return ids
+
+
 _HUE_TYPE_MAP: dict[str, str] = {
     "sultan_bulb": "light",
     "flood_bulb": "light",
@@ -167,6 +191,67 @@ Paste your **Bridge IP** and **Username** into the fields below.
     # ------------------------------------------------------------------
     # Discovery
     # ------------------------------------------------------------------
+
+    async def watch_states(self):
+        """Each light whose state changes, from the bridge's event stream (SDK 0.32.0): a chart
+        records the change at once instead of at the next 5-minute reading.
+
+        The v2 stream (same app key) names each light by its v1 id, mapped to the entity id
+        discovery gives it. Reconnects after a drop with a growing delay and waits out unset
+        settings: it never ends on its own (a watcher that keeps ending marks the package
+        failing)."""
+        delay: float = _WATCH_RETRY_SECONDS
+        while True:
+            bridge_ip, username = self._bridge_ip(), self._username()
+            if not bridge_ip or not username:
+                await asyncio.sleep(_WATCH_UNCONFIGURED_SECONDS)
+                continue
+            try:
+                names: dict[str, str] = await self._entity_ids(bridge_ip, username)
+                logger.info("Hue watching for changes", lights=len(names))
+                async for line in self._event_lines(bridge_ip, username):
+                    delay = _WATCH_RETRY_SECONDS
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        data: Any = json.loads(line[len("data:"):])
+                    except ValueError:
+                        continue
+                    for light_id in _changed_lights(data):
+                        if light_id not in names:  # added since: read the names again
+                            names = await self._entity_ids(bridge_ip, username)
+                        if light_id in names:
+                            yield names[light_id]
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("Hue watch dropped", error=str(e), error_type=type(e).__name__)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _WATCH_RETRY_MAX_SECONDS)
+
+    async def _entity_ids(self, bridge_ip: str, username: str) -> dict[str, str]:
+        """v1 light id -> the entity id discovery gives that light."""
+        import httpx
+
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(f"http://{bridge_ip}/api/{username}/lights")
+            lights: Any = resp.json()
+        if not isinstance(lights, dict):
+            raise ValueError(f"Hue bridge refused the light list: {lights}")
+        return {lid: _slugify(d.get("name", "")) or f"hue_light_{lid}" for lid, d in lights.items() if isinstance(d, dict)}
+
+    async def _event_lines(self, bridge_ip: str, username: str) -> AsyncIterator[str]:
+        """The bridge's v2 event stream, line by line, until it drops. The bridge's HTTPS
+        certificate is signed by Signify's own CA, so it isn't verified: the package already
+        talks to the bridge over plain HTTP on the LAN."""
+        import httpx
+
+        async with httpx.AsyncClient(verify=False, timeout=httpx.Timeout(10, read=None)) as client:
+            async with client.stream("GET", f"https://{bridge_ip}/eventstream/clip/v2",
+                                     headers={"hue-application-key": username, "Accept": "text/event-stream"}) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    yield line
 
     async def discover(self, timeout: float = 5.0) -> list[DiscoveredDevice]:
         bridge_ip: str | None = self._bridge_ip()

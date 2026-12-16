@@ -5,7 +5,7 @@ description: >-
   Philips Hue light discovery and control via local Bridge API.
   Supports on/off, brightness, RGB color, color temperature, and
   voice control through the generic device-control path.
-version: 1.1.0
+version: "1.2.0"
 min_jarvis_version: "0.9.0"
 license: Apache-2.0
 
